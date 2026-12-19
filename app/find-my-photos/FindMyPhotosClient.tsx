@@ -4,10 +4,10 @@ import { useState, useRef, useCallback, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   loadModels,
+  loadIndex,
   extractDescriptor,
+  averageDescriptors,
   findMatches,
-  fetchDescriptors,
-  type FaceDescriptorMap,
   type MatchResult,
 } from "@/lib/face-match";
 import { formatEventName, EVENT_DETAILS } from "@/lib/shared";
@@ -37,6 +37,8 @@ export default function FindMyPhotosClient() {
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [selfieDataUrl, setSelfieDataUrl] = useState<string | null>(null);
   const [videoReady, setVideoReady] = useState(false);
+  const [eventFilter, setEventFilter] = useState<string | null>(null);
+  const [hint, setHint] = useState("");
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -68,6 +70,15 @@ export default function FindMyPhotosClient() {
     [] // stable — streamRef is a ref, not a dependency
   );
 
+  // Warm up models + gallery index in the background so searching feels instant.
+  useEffect(() => {
+    const t = setTimeout(() => {
+      loadModels().catch(() => {});
+      loadIndex().catch(() => {});
+    }, 300);
+    return () => clearTimeout(t);
+  }, []);
+
   // Cleanup camera on unmount
   useEffect(() => {
     return () => {
@@ -88,12 +99,9 @@ export default function FindMyPhotosClient() {
   const startCamera = useCallback(async () => {
     try {
       setStatus("loading-models");
-      setStatusMessage("Loading AI models...");
-      await loadModels();
-
       setStatusMessage("Starting camera...");
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+        video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 960 } },
       });
       streamRef.current = stream;
 
@@ -109,102 +117,129 @@ export default function FindMyPhotosClient() {
     }
   }, []);
 
-  const captureSelfie = useCallback(async () => {
-    if (!videoRef.current || !canvasRef.current) return;
-
-    const video = videoRef.current;
-
-    // Guard against 0-dimension video
-    if (video.videoWidth === 0 || video.videoHeight === 0) {
-      console.warn("Video not ready, dimensions are 0.");
+  const processImages = useCallback(async (frames: HTMLCanvasElement[]) => {
+    setStatus("loading-models");
+    setStatusMessage("Loading face recognition...");
+    try {
+      await loadModels();
+    } catch (err) {
+      console.error("Model load error:", err);
+      setStatus("error");
+      setStatusMessage("Couldn't load the face recognition models. Check your connection and try again.");
       return;
     }
 
-    const canvas = canvasRef.current;
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const ctx = canvas.getContext("2d")!;
-    ctx.drawImage(video, 0, 0);
-
-    // Save selfie preview
-    setSelfieDataUrl(canvas.toDataURL("image/jpeg", 0.8));
-
-    // Stop camera
-    stopCamera();
-
-    // Process
-    await processImage(canvas);
-  }, [stopCamera]);
-
-  const handleFileUpload = useCallback(
-    async (e: React.ChangeEvent<HTMLInputElement>) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-
-      setStatus("loading-models");
-      setStatusMessage("Loading AI models...");
-      await loadModels();
-
-      setStatusMessage("Processing your photo...");
-
-      const img = new window.Image();
-      img.onload = async () => {
-        // Draw to canvas
-        const canvas = canvasRef.current!;
-        const MAX = 640;
-        const scale = Math.min(MAX / img.width, MAX / img.height, 1);
-        canvas.width = img.width * scale;
-        canvas.height = img.height * scale;
-        const ctx = canvas.getContext("2d")!;
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-
-        setSelfieDataUrl(canvas.toDataURL("image/jpeg", 0.8));
-        await processImage(canvas);
-      };
-      img.src = URL.createObjectURL(file);
-    },
-    []
-  );
-
-  const processImage = async (canvas: HTMLCanvasElement) => {
     setStatus("scanning");
     setStatusMessage("Detecting your face...");
-
     try {
-      const descriptor = await extractDescriptor(canvas);
+      const found = [];
+      for (const f of frames) {
+        const r = await extractDescriptor(f);
+        if (r) found.push(r);
+      }
 
-      if (!descriptor) {
+      if (!found.length) {
         setStatus("no-results");
+        setHint("");
         setStatusMessage(
-          "Could not detect a face. Please try again with a clearer photo."
+          "We couldn't find a face. Use a well-lit, front-facing photo with your whole face visible (no sunglasses or heavy filters)."
         );
         return;
       }
 
-      setStatusMessage("Searching through all wedding photos...");
+      const best = Math.max(...found.map((r) => r.quality.size));
+      if (best < 0.12) {
+        setStatus("no-results");
+        setHint("");
+        setStatusMessage("Your face looks too small in the photo. Move closer or crop in, then try again.");
+        return;
+      }
+      setHint(
+        found.some((r) => r.quality.faceCount > 1)
+          ? "Several faces were in your photo — we used the biggest one. For best results use a photo of just you."
+          : ""
+      );
 
-      const allDescriptors: FaceDescriptorMap = await fetchDescriptors();
-      const matchResults = findMatches(descriptor, allDescriptors, 0.45);
+      setStatusMessage("Searching through all wedding photos...");
+      const index = await loadIndex();
+      const embedding = averageDescriptors(found.map((r) => r.embedding));
+      const matchResults = findMatches(embedding, index);
 
       if (matchResults.length === 0) {
         setStatus("no-results");
         setStatusMessage(
-          "No matching photos found. Try a different photo or adjust your angle."
+          "No matching photos found. Try a clearer, front-facing photo — or a second one taken in different light."
         );
         return;
       }
 
       setMatches(matchResults);
+      setEventFilter(null);
       setStatus("results");
       setStatusMessage(`Found ${matchResults.length} photos of you!`);
     } catch (err) {
       console.error("Processing error:", err);
       setStatus("error");
-      setStatusMessage(
-        "Something went wrong. Please try again."
-      );
+      setStatusMessage("Something went wrong while searching. Please try again.");
     }
-  };
+  }, []);
+
+  const captureSelfie = useCallback(async () => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas || video.videoWidth === 0) return;
+
+    // Grab a few frames so one blink / blur doesn't ruin the search.
+    const frames: HTMLCanvasElement[] = [];
+    for (let i = 0; i < 3; i++) {
+      const c = document.createElement("canvas");
+      c.width = video.videoWidth;
+      c.height = video.videoHeight;
+      c.getContext("2d")!.drawImage(video, 0, 0);
+      frames.push(c);
+      if (i < 2) await new Promise((r) => setTimeout(r, 250));
+    }
+
+    canvas.width = frames[0].width;
+    canvas.height = frames[0].height;
+    canvas.getContext("2d")!.drawImage(frames[0], 0, 0);
+    setSelfieDataUrl(canvas.toDataURL("image/jpeg", 0.8));
+    stopCamera();
+    await processImages(frames);
+  }, [stopCamera, processImages]);
+
+  const handleFileUpload = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const files = Array.from(e.target.files ?? []).slice(0, 5);
+      e.target.value = ""; // allow re-selecting the same file
+      if (!files.length) return;
+
+      setStatus("loading-models");
+      setStatusMessage("Preparing your photo...");
+      try {
+        const MAX = 1024;
+        const frames: HTMLCanvasElement[] = [];
+        for (const file of files) {
+          // imageOrientation honours EXIF so phone photos aren't sideways
+          const bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
+          const scale = Math.min(MAX / bmp.width, MAX / bmp.height, 1);
+          const c = document.createElement("canvas");
+          c.width = Math.round(bmp.width * scale);
+          c.height = Math.round(bmp.height * scale);
+          c.getContext("2d")!.drawImage(bmp, 0, 0, c.width, c.height);
+          bmp.close();
+          frames.push(c);
+        }
+        setSelfieDataUrl(frames[0].toDataURL("image/jpeg", 0.8));
+        await processImages(frames);
+      } catch (err) {
+        console.error("Upload error:", err);
+        setStatus("error");
+        setStatusMessage("We couldn't read that image. Please try a different photo.");
+      }
+    },
+    [processImages]
+  );
 
   const reset = useCallback(() => {
     stopCamera();
@@ -213,18 +248,10 @@ export default function FindMyPhotosClient() {
     setMatches([]);
     setSelfieDataUrl(null);
     setLightboxIndex(null);
+    setEventFilter(null);
+    setHint("");
   }, [stopCamera]);
 
-  // Convert matches to Photo objects for MasonryGrid/Lightbox
-  const matchedPhotos = matches.map((m) => ({
-    src: cloudinaryUrl(m.publicId, 1600),
-    thumb: cloudinaryUrl(m.publicId, 600),
-    alt: `${formatEventName(m.event)} photo`,
-    event: m.event,
-    filename: `${m.publicId.split("/").pop()}.webp`,
-  }));
-
-  // Group matches by event
   const matchesByEvent = matches.reduce(
     (acc, m) => {
       acc[m.event] = (acc[m.event] || 0) + 1;
@@ -233,6 +260,18 @@ export default function FindMyPhotosClient() {
     {} as Record<string, number>
   );
 
+  const visible = eventFilter ? matches.filter((m) => m.event === eventFilter) : matches;
+  const highCount = matches.filter((m) => m.confidence === "high").length;
+
+  // Convert matches to Photo objects for MasonryGrid/Lightbox
+  const matchedPhotos = visible.map((m) => ({
+    src: cloudinaryUrl(m.publicId, 1600),
+    thumb: cloudinaryUrl(m.publicId, 600),
+    alt: `${formatEventName(m.event)} photo`,
+    event: m.event,
+    filename: `${m.publicId.split("/").pop()}.webp`,
+  }));
+
   return (
     <>
       <canvas ref={canvasRef} className="hidden" />
@@ -240,7 +279,7 @@ export default function FindMyPhotosClient() {
         ref={fileInputRef}
         type="file"
         accept="image/*"
-        capture="user"
+        multiple
         className="hidden"
         onChange={handleFileUpload}
       />
@@ -258,7 +297,7 @@ export default function FindMyPhotosClient() {
       </section>
 
       {/* Main Content */}
-      <section className="px-4 py-10 bg-warm-white min-h-[60vh]">
+      <section className={`px-4 py-10 bg-warm-white ${status === "results" ? "" : "min-h-[60vh]"}`}>
         <div className="max-w-2xl mx-auto">
           <AnimatePresence mode="wait">
             {/* IDLE STATE */}
@@ -329,10 +368,17 @@ export default function FindMyPhotosClient() {
                         <polyline points="17 8 12 3 7 8" />
                         <line x1="12" y1="3" x2="12" y2="15" />
                       </svg>
-                      Upload Photo
+                      Upload Photo(s)
                     </button>
                   </div>
                 </div>
+
+                {/* Tips */}
+                <ul className="text-xs text-charcoal-light font-body space-y-1 text-left max-w-sm mx-auto">
+                  <li>• Face the camera in good light — no sunglasses or masks</li>
+                  <li>• Just you in the shot works best</li>
+                  <li>• Not found? Upload 2–3 different photos of yourself for better accuracy</li>
+                </ul>
 
                 {/* Privacy note */}
                 <p className="text-xs text-charcoal-light/50 font-body flex items-center justify-center gap-1.5">
@@ -594,6 +640,11 @@ export default function FindMyPhotosClient() {
                       <h2 className="text-2xl font-heading text-charcoal">
                         🎉 {matches.length} Photos Found!
                       </h2>
+                      {highCount < matches.length && (
+                        <p className="text-xs text-charcoal-light font-body mt-1">
+                          {highCount} strong matches · {matches.length - highCount} possible — best first
+                        </p>
+                      )}
                     </div>
                   </div>
 
@@ -602,16 +653,23 @@ export default function FindMyPhotosClient() {
                     {Object.entries(matchesByEvent).map(([event, count]) => {
                       const details = EVENT_DETAILS[event];
                       return (
-                        <span
+                        <button
                           key={event}
-                          className="px-3 py-1 rounded-full text-xs font-body bg-white border border-gold-light/30 text-charcoal"
+                          onClick={() => setEventFilter(eventFilter === event ? null : event)}
+                          aria-pressed={eventFilter === event}
+                          className={`px-3 py-1 rounded-full text-xs font-body border transition-colors ${
+                            eventFilter === event
+                              ? "bg-gold text-white border-gold"
+                              : "bg-white border-gold-light/30 text-charcoal hover:bg-gold-light/10"
+                          }`}
                         >
                           {details?.emoji || "📸"} {formatEventName(event)}: {count}
-                        </span>
+                        </button>
                       );
                     })}
                   </div>
 
+                  {hint && <p className="text-xs text-charcoal-light/70 font-body mb-3">{hint}</p>}
                   <button
                     onClick={reset}
                     className="text-sm text-charcoal-light hover:text-gold font-body tracking-wider transition-colors"

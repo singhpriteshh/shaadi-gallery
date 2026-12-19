@@ -1,210 +1,143 @@
 #!/usr/bin/env node
-
 /**
- * Pre-processing script: Downloads all gallery photos from Cloudinary,
- * runs face detection using @vladmandic/human (InsightFace), and saves
- * face embeddings to lib/face-descriptors.json.
+ * Builds the face index used by "Find My Photos".
  *
- * Usage: node scripts/generate-face-descriptors.mjs
+ * For every gallery photo: download, detect faces (with landmark alignment),
+ * compute embeddings, then post-process the whole set:
+ *   - subtract the gallery mean embedding (embeddings are all-positive, so raw
+ *     cosine similarity is high for *everyone* — centering fixes that)
+ *   - L2-normalise, quantise to int8, base64 encode (≈8x smaller than JSON floats)
+ *
+ * Output: public/face-index.json  (served statically + CDN cached)
+ * Raw embeddings are cached in scripts/.face-cache.json so reruns resume.
+ *
+ * Usage: npm run generate:faces
  */
-
 import H from "@vladmandic/human";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 
 const Human = H.Human || H.default?.Human || H;
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(__dirname, "..");
-
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLOUD_NAME = "dwcrdvkzz";
-const CONCURRENCY = 3; // parallel downloads (reduced for stability)
-const PHOTO_WIDTH = 800; // download width for face detection
+const CONCURRENCY = 3;
+const PHOTO_WIDTH = 1280;
+const MIN_FACE_PX = 40; // ignore specks in the background
+const CACHE = path.join(ROOT, "scripts", ".face-cache.json");
+const OUT = path.join(ROOT, "public", "face-index.json");
+const VERSION = 2;
 
-function cloudinaryUrl(publicId, width) {
-  return `https://res.cloudinary.com/${CLOUD_NAME}/image/upload/f_jpg,q_auto,w_${width}/${publicId}`;
-}
+const url = (id) =>
+  `https://res.cloudinary.com/${CLOUD_NAME}/image/upload/f_jpg,q_90,w_${PHOTO_WIDTH}/${id}`;
 
-let human;
+const human = new Human({
+  modelBasePath: `file://${path.join(ROOT, "public", "models")}/`,
+  backend: "tensorflow",
+  cacheSensitivity: 0,
+  face: {
+    enabled: true,
+    detector: { enabled: true, rotation: true, maxDetected: 40, minConfidence: 0.4, return: false },
+    mesh: { enabled: true },
+    iris: { enabled: false },
+    emotion: { enabled: false },
+    description: { enabled: true },
+    antispoof: { enabled: false },
+    liveness: { enabled: false },
+  },
+  body: { enabled: false },
+  hand: { enabled: false },
+  gesture: { enabled: false },
+  segmentation: { enabled: false },
+  object: { enabled: false },
+});
 
-async function initHuman() {
-  console.log("📦 Loading @vladmandic/human models (InsightFace)...");
-
-  const config = {
-    modelBasePath: "https://vladmandic.github.io/human-models/models/",
-    backend: "tensorflow",
-    face: {
-      enabled: true,
-      detector: { enabled: true, rotation: false, maxDetected: 20, minConfidence: 0.3 },
-      mesh: { enabled: false },
-      iris: { enabled: false },
-      emotion: { enabled: false },
-      description: { enabled: true },
-    },
-    body: { enabled: false },
-    hand: { enabled: false },
-    gesture: { enabled: false },
-    segmentation: { enabled: false },
-    object: { enabled: false },
-  };
-
-  human = new Human(config);
-  await human.load();
-  console.log("✅ Models loaded\n");
-}
-
-async function downloadImageBuffer(url) {
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
-  const buffer = Buffer.from(await response.arrayBuffer());
-  return buffer;
-}
-
-async function processPhoto(publicId) {
-  const url = cloudinaryUrl(publicId, PHOTO_WIDTH);
-  try {
-    const buffer = await downloadImageBuffer(url);
-
-    // Human can accept a raw tensor or we can use its built-in image decoding
-    // For Node.js, we pass the buffer and let Human/tf decode it
-    const tensor = human.tf.node.decodeImage(buffer, 3);
-    const result = await human.detect(tensor);
-    human.tf.dispose(tensor);
-
-    if (!result.face || result.face.length === 0) {
-      return { publicId, faces: [] };
+async function fetchBuf(u, tries = 3) {
+  for (let i = 0; i < tries; i++) {
+    try {
+      const r = await fetch(u);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return Buffer.from(await r.arrayBuffer());
+    } catch (e) {
+      if (i === tries - 1) throw e;
+      await new Promise((r) => setTimeout(r, 800 * (i + 1)));
     }
-
-    const faces = result.face
-      .filter((f) => f.embedding && f.embedding.length > 0)
-      .map((f) => ({
-        descriptor: Array.from(f.embedding),
-      }));
-
-    return { publicId, faces };
-  } catch (err) {
-    console.error(`  ❌ Error processing ${publicId}: ${err.message}`);
-    return { publicId, faces: [], error: err.message };
   }
 }
 
-async function processInBatches(items, batchSize, fn) {
-  const results = [];
-  for (let i = 0; i < items.length; i += batchSize) {
-    const batch = items.slice(i, i + batchSize);
-    const batchResults = await Promise.all(batch.map(fn));
-    results.push(...batchResults);
+async function processPhoto(id) {
+  try {
+    const buf = await fetchBuf(url(id));
+    const tensor = human.tf.node.decodeImage(buf, 3);
+    const [h, w] = tensor.shape;
+    const res = await human.detect(tensor);
+    human.tf.dispose(tensor);
+    const faces = (res.face || [])
+      .filter((f) => f.embedding?.length && f.box && Math.min(f.box[2], f.box[3]) >= MIN_FACE_PX)
+      .map((f) => ({
+        e: Array.from(f.embedding).map((v) => Math.round(v * 1e5) / 1e5),
+        s: +(Math.min(f.box[2], f.box[3]) / Math.min(w, h)).toFixed(3), // relative size
+        c: +(f.score ?? 0).toFixed(3),
+      }));
+    return { id, faces };
+  } catch (e) {
+    console.error(`\n  ❌ ${id}: ${e.message}`);
+    return { id, faces: [], failed: true };
   }
-  return results;
+}
+
+function build(raw) {
+  const all = Object.values(raw).flat();
+  if (!all.length) throw new Error("no faces found");
+  const dim = all[0].e.length;
+  const mean = new Float64Array(dim);
+  for (const f of all) for (let i = 0; i < dim; i++) mean[i] += f.e[i] / all.length;
+
+  const photos = {};
+  for (const [id, faces] of Object.entries(raw)) {
+    if (!faces.length) continue;
+    photos[id] = faces.map((f) => {
+      const v = f.e.map((x, i) => x - mean[i]);
+      const n = Math.hypot(...v) || 1;
+      const u = v.map((x) => x / n);
+      const max = Math.max(...u.map(Math.abs)) || 1;
+      const q = Buffer.from(Int8Array.from(u.map((x) => Math.round((x / max) * 127))).buffer);
+      return { d: q.toString("base64"), m: +max.toFixed(5), s: f.s, c: f.c };
+    });
+  }
+  return { version: VERSION, dim, mean: Array.from(mean, (x) => +x.toFixed(5)), photos };
 }
 
 async function main() {
-  console.log("🎭 Face Descriptor Generator for Shaadi Gallery (InsightFace)\n");
-  console.log("=".repeat(50));
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "lib", "cloudinary-manifest.json"), "utf8"));
+  const ids = Object.values(manifest).flat();
+  console.log(`📸 ${ids.length} photos`);
+  await human.load();
+  await human.warmup().catch(() => {});
 
-  // Load manifest
-  const manifestPath = path.join(ROOT, "lib", "cloudinary-manifest.json");
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
-
-  const events = Object.keys(manifest);
-  const allPublicIds = events.flatMap((event) => manifest[event]);
-  console.log(`\n📸 Found ${allPublicIds.length} photos across ${events.length} events`);
-  events.forEach((e) => console.log(`   • ${e}: ${manifest[e].length} photos`));
-
-  // Load models
-  await initHuman();
-
-  // Check for existing progress
-  const outputPath = path.join(ROOT, "lib", "face-descriptors.json");
-  let existing = {};
-  if (fs.existsSync(outputPath)) {
-    try {
-      existing = JSON.parse(fs.readFileSync(outputPath, "utf-8"));
-      // Check if existing descriptors use the new 512-dim format
-      const firstEntry = Object.values(existing).find((faces) => faces.length > 0);
-      if (firstEntry && firstEntry[0]?.descriptor?.length !== 512) {
-        console.log("⚠️  Existing descriptors use old format (128-dim). Starting fresh.\n");
-        existing = {};
-      } else {
-        const existingCount = Object.keys(existing).length;
-        console.log(`📄 Found existing file with ${existingCount} entries, resuming...\n`);
-      }
-    } catch {
-      existing = {};
-    }
+  let raw = {};
+  if (fs.existsSync(CACHE)) {
+    const c = JSON.parse(fs.readFileSync(CACHE, "utf8"));
+    if (c.version === VERSION) raw = c.raw;
   }
+  const todo = ids.filter((id) => !(id in raw));
+  console.log(`🔍 ${todo.length} to process (${ids.length - todo.length} cached)`);
 
-  // Filter out already-processed photos
-  const remaining = allPublicIds.filter((id) => !existing.hasOwnProperty(id));
-  console.log(`🔍 Processing ${remaining.length} remaining photos (${allPublicIds.length - remaining.length} already done)\n`);
-
-  if (remaining.length === 0) {
-    console.log("✅ All photos already processed!");
-    printStats(existing);
-    return;
+  let done = 0;
+  const t0 = Date.now();
+  for (let i = 0; i < todo.length; i += CONCURRENCY) {
+    const rs = await Promise.all(todo.slice(i, i + CONCURRENCY).map(processPhoto));
+    for (const r of rs) if (!r.failed) raw[r.id] = r.faces;
+    done += rs.length;
+    const eta = (((Date.now() - t0) / done) * (todo.length - done)) / 1000;
+    process.stdout.write(`\r  ${done}/${todo.length}  ~${eta.toFixed(0)}s left  `);
+    if (done % 60 < CONCURRENCY) fs.writeFileSync(CACHE, JSON.stringify({ version: VERSION, raw }));
   }
+  fs.writeFileSync(CACHE, JSON.stringify({ version: VERSION, raw }));
 
-  let processed = 0;
-  const total = remaining.length;
-  const startTime = Date.now();
-
-  const results = await processInBatches(remaining, CONCURRENCY, async (publicId) => {
-    const result = await processPhoto(publicId);
-    processed++;
-
-    const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-    const eta = (((Date.now() - startTime) / processed) * (total - processed) / 1000).toFixed(0);
-    const facesFound = result.faces.length;
-    const bar = "█".repeat(Math.floor((processed / total) * 30)).padEnd(30, "░");
-
-    process.stdout.write(
-      `\r  [${bar}] ${processed}/${total} | ${elapsed}s elapsed | ~${eta}s remaining | Faces: ${facesFound}`
-    );
-
-    return result;
-  });
-
-  console.log("\n");
-
-  // Merge results
-  const descriptors = { ...existing };
-  let totalFaces = 0;
-  let photosWithFaces = 0;
-
-  for (const result of results) {
-    descriptors[result.publicId] = result.faces;
-    if (result.faces.length > 0) {
-      totalFaces += result.faces.length;
-      photosWithFaces++;
-    }
-  }
-
-  // Save
-  fs.writeFileSync(outputPath, JSON.stringify(descriptors, null, 0));
-  const fileSizeMB = (fs.statSync(outputPath).size / 1024 / 1024).toFixed(2);
-  console.log(`💾 Saved to lib/face-descriptors.json (${fileSizeMB} MB)\n`);
-
-  printStats(descriptors);
+  const index = build(raw);
+  fs.writeFileSync(OUT, JSON.stringify(index));
+  const faces = Object.values(index.photos).flat().length;
+  console.log(`\n💾 ${OUT} ${(fs.statSync(OUT).size / 1e6).toFixed(2)} MB — ${Object.keys(index.photos).length} photos, ${faces} faces`);
 }
-
-function printStats(descriptors) {
-  const entries = Object.entries(descriptors);
-  const withFaces = entries.filter(([, faces]) => faces.length > 0);
-  const totalFaces = entries.reduce((sum, [, faces]) => sum + faces.length, 0);
-
-  // Check embedding dimension
-  const sampleFace = withFaces.length > 0 ? withFaces[0][1][0] : null;
-  const embeddingDim = sampleFace?.descriptor?.length || "N/A";
-
-  console.log("=".repeat(50));
-  console.log("📊 Statistics:");
-  console.log(`   • Total photos processed: ${entries.length}`);
-  console.log(`   • Photos with faces: ${withFaces.length}`);
-  console.log(`   • Photos without faces: ${entries.length - withFaces.length}`);
-  console.log(`   • Total faces detected: ${totalFaces}`);
-  console.log(`   • Embedding dimension: ${embeddingDim}`);
-  console.log("=".repeat(50));
-}
-
-main().catch(console.error);
+main();

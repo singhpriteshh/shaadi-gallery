@@ -108,7 +108,7 @@ export default function Lightbox({
     };
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
-  }, [onClose, goNext, goPrev, toggleFullscreen]);
+  }, [onClose, goNext, goPrev, toggleFullscreen, handleDownload]);
 
   // Slideshow autoplay
   useEffect(() => {
@@ -162,6 +162,9 @@ export default function Lightbox({
     <AnimatePresence>
       <motion.div
         ref={containerRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Photo viewer"
         className="fixed inset-0 z-100 flex items-center justify-center bg-charcoal"
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
@@ -229,7 +232,7 @@ export default function Lightbox({
                   ? "bg-gold text-charcoal"
                   : "bg-white/10 text-white hover:bg-white/20"
               }`}
-              title="Download photo"
+              title="Download photo" aria-label="Download photo"
             >
               {isDownloading ? (
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="animate-spin">
@@ -248,7 +251,7 @@ export default function Lightbox({
             <button
               onClick={onClose}
               className="p-2 rounded-full bg-white/10 text-white hover:bg-white/20 transition-colors"
-              title="Close (Esc)"
+              title="Close (Esc)" aria-label="Close"
             >
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                 <path d="M18 6 6 18M6 6l12 12" />
@@ -263,7 +266,7 @@ export default function Lightbox({
             <button
               onClick={goPrev}
               className="absolute left-4 z-10 p-3 rounded-full bg-white/10 text-white hover:bg-white/20 transition-colors"
-              title="Previous (←)"
+              title="Previous (←)" aria-label="Previous photo"
             >
               <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                 <path d="M15 18l-6-6 6-6" />
@@ -272,7 +275,7 @@ export default function Lightbox({
             <button
               onClick={goNext}
               className="absolute right-4 z-10 p-3 rounded-full bg-white/10 text-white hover:bg-white/20 transition-colors"
-              title="Next (→)"
+              title="Next (→)" aria-label="Next photo"
             >
               <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                 <path d="M9 18l6-6-6-6" />
