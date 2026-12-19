@@ -20,6 +20,15 @@ const nextConfig: NextConfig = {
     },
   },
   serverExternalPackages: ["@vladmandic/human"],
+  // Face detection runs only in the browser (dynamic import on user action).
+  // Keep the huge TensorFlow packages out of the serverless function bundles.
+  outputFileTracingExcludes: {
+    "*": [
+      "node_modules/@tensorflow/**",
+      "node_modules/@vladmandic/**",
+      "node_modules/@mapbox/**",
+    ],
+  },
 };
 
 export default nextConfig;
